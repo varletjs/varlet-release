@@ -243,7 +243,7 @@ changelog({
   file?: string                // 输出的日志文件名，默认为 'CHANGELOG.md'
   showTypes?: string[]         // 显示的 commit 类型，默认 ['feat', 'fix', 'perf', 'revert', 'refactor']
   outputUnreleased?: boolean   // 是否输出 unreleased 版本变更
-  writerOpt?: object           // conventional-changelog-writer 具体配置参数
+  writerOpt?: object           // 自定义 writer 配置参数（template、transform、partials、排序等）
 })
 ```
 

@@ -1,9 +1,34 @@
-import { createWriteStream } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
 import { resolve as resolvePath } from 'node:path'
 import { spinner } from '@clack/prompts'
-import { StandardChangelog } from 'standard-changelog'
-import type { Commit, ConventionalChangelog } from 'standard-changelog'
+import { getHostOptions, getRawCommits, getSemverTags, readPackageInfo } from './changelog/git.ts'
+import { createCommitParser } from './changelog/parser.ts'
+import { defaultTemplate } from './changelog/templates.ts'
+import type {
+  ChangelogContext,
+  ChangelogOptions,
+  Commit,
+  CommitGroup,
+  CommitNote,
+  CommitReference,
+  CommitType,
+  NoteGroup,
+  WriterOptions,
+} from './changelog/types.ts'
+import { renderChangelog } from './changelog/writer.ts'
 import { COMMIT_HEADER_RE } from './commitLint.ts'
+
+export type {
+  ChangelogContext,
+  ChangelogOptions,
+  Commit,
+  CommitGroup,
+  CommitNote,
+  CommitReference,
+  CommitType,
+  NoteGroup,
+  WriterOptions,
+}
 
 const COMMIT_TYPE_MAP = {
   feat: 'Features',
@@ -18,22 +43,18 @@ const COMMIT_TYPE_MAP = {
   ci: 'Continuous Integration',
 } as const
 
-type CommitType = keyof typeof COMMIT_TYPE_MAP
-
-const ALWAYS_SHOW_TYPES = ['feat', 'fix', 'perf', 'revert', 'refactor'] as NonNullable<ChangelogOptions['showTypes']>
+const ALWAYS_SHOW_TYPES: readonly CommitType[] = ['feat', 'fix', 'perf', 'revert', 'refactor']
 
 // The breaking change description ends at the next footer token (Token: value / Token #value)
 // or the end of the text, following the Conventional Commits specification.
 const BREAKING_CHANGE_RE = /BREAKING CHANGES?:\s*([\s\S]*?)(?=\r?\n[\w-]+(?::\s|\s#)|$)/
 
-type Context = Parameters<ConventionalChangelog['context']>['0']
-
-function linkify(text: string, context: Context, issues: string[]): string {
+function linkify(text: string, context: ChangelogContext, issues: string[]): string {
   let result = text
   const repoUrl = context.repository ? `${context.host}/${context.owner}/${context.repository}` : context.repoUrl
 
   if (repoUrl) {
-    const issueBaseUrl = `${repoUrl}/issues/`
+    const issueBaseUrl = `${repoUrl}/${context.issue || 'issues'}/`
     result = result.replace(/#([0-9]+)/g, (_, issue) => {
       issues.push(issue)
       return `[#${issue}](${issueBaseUrl}${issue})`
@@ -85,7 +106,7 @@ function tryParseHeader(
   }
 }
 
-function processBreakingChanges(commit: Commit, context: Context, issues: string[]): boolean {
+function processBreakingChanges(commit: Commit, context: ChangelogContext, issues: string[]): boolean {
   let discard = true
 
   commit.notes.forEach((note) => {
@@ -127,11 +148,7 @@ function processBreakingChanges(commit: Commit, context: Context, issues: string
   return discard
 }
 
-function mapCommitType(
-  commit: Commit,
-  discard: boolean,
-  showTypes: NonNullable<ChangelogOptions['showTypes']>,
-): boolean {
+function mapCommitType(commit: Commit, discard: boolean, showTypes: readonly CommitType[]): boolean {
   if (commit.revert) {
     commit.type = 'revert'
   }
@@ -151,53 +168,9 @@ function mapCommitType(
   return !discard
 }
 
-function createDefaultWriterOpts({
-  showTypes,
-}: {
-  showTypes: NonNullable<ChangelogOptions['showTypes']>
-}): NonNullable<ChangelogOptions['writerOpt']> {
+function createDefaultWriterOpts({ showTypes }: { showTypes: readonly CommitType[] }): WriterOptions {
   return {
-    template(context): string {
-      const { headerPartial, preamblePartial, commitPartial, footerPartial, commitGroups } = context
-
-      const blocks: string[] = []
-
-      const header = headerPartial(context)
-      if (header) {
-        blocks.push(header)
-      }
-
-      const preamble = preamblePartial(context)
-      if (preamble) {
-        blocks.push(preamble)
-      }
-
-      const footer = footerPartial(context)
-      if (footer) {
-        blocks.push(footer)
-      }
-
-      if (commitGroups) {
-        for (const group of commitGroups) {
-          if (!group.commits?.length) {
-            continue
-          }
-          const items: string[] = []
-          items.push(`### ${group.title}`)
-          items.push('')
-          for (const commit of group.commits) {
-            const rendered = commitPartial(context, commit)
-            if (rendered) {
-              items.push(`* ${rendered}`)
-            }
-          }
-          blocks.push(items.join('\n'))
-        }
-      }
-
-      return blocks.join('\n\n')
-    },
-
+    template: defaultTemplate,
     transform(_commit, context) {
       const commit = JSON.parse(JSON.stringify(_commit)) as Commit
       const issues: string[] = []
@@ -225,16 +198,7 @@ function createDefaultWriterOpts({
   }
 }
 
-export interface ChangelogOptions {
-  cwd?: string
-  releaseCount?: number
-  file?: string
-  showTypes?: readonly CommitType[]
-  outputUnreleased?: boolean
-  writerOpt?: Parameters<ConventionalChangelog['writer']>[0]
-}
-
-export function changelog({
+export async function changelog({
   cwd = process.cwd(),
   releaseCount = 0,
   file = 'CHANGELOG.md',
@@ -245,28 +209,40 @@ export function changelog({
   const s = spinner()
   s.start('Generating changelog')
 
-  const defaultWriterOpts = writerOpt || createDefaultWriterOpts({ showTypes })
+  try {
+    const { packageData, repository } = await readPackageInfo(cwd)
+    const hostOptions = getHostOptions(repository)
+    const semverTags = await getSemverTags(cwd)
+    const rawCommits = await getRawCommits(cwd, semverTags, releaseCount)
+    const parseCommit = createCommitParser(hostOptions)
+    const commits = rawCommits.map((raw) => parseCommit(raw))
 
-  return new Promise((resolve, reject) => {
-    const generator = new StandardChangelog(cwd).readPackage().options({
-      releaseCount,
+    const baseContext: ChangelogContext = {
+      packageData,
+      version: typeof packageData.version === 'string' ? packageData.version : undefined,
+      gitSemverTags: semverTags,
+      repoUrl: repository?.url,
+      host: repository?.host,
+      owner: repository?.owner,
+      repository: repository?.project,
+      issue: hostOptions?.issue,
+      commit: hostOptions?.commit,
+      compare: hostOptions?.compare,
+    }
+
+    const defaultWriterOpts = createDefaultWriterOpts({ showTypes })
+    const writerOpts: WriterOptions = writerOpt ? { ...defaultWriterOpts, ...writerOpt } : defaultWriterOpts
+
+    const output = await renderChangelog(commits, baseContext, {
+      writerOpts,
+      semverTags,
       outputUnreleased,
     })
 
-    const onError = (error: Error) => {
-      s.cancel('Changelog generation failed')
-      reject(error)
-    }
-
-    generator
-      .writer(defaultWriterOpts)
-      .writeStream()
-      .on('error', onError)
-      .pipe(createWriteStream(resolvePath(cwd, file)))
-      .on('error', onError)
-      .on('close', () => {
-        s.stop('Changelog generated successfully!')
-        resolve()
-      })
-  })
+    await writeFile(resolvePath(cwd, file), output, 'utf-8')
+    s.stop('Changelog generated successfully!')
+  } catch (error) {
+    s.cancel('Changelog generation failed')
+    throw error
+  }
 }

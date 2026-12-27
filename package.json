@@ -44,7 +44,6 @@
     "cleye": "^2.7.0",
     "rslog": "^2.3.0",
     "semver": "^7.8.6",
-    "standard-changelog": "^8.1.0",
     "tinyexec": "^1.6.0"
   },
   "devDependencies": {

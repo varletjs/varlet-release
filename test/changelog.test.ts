@@ -4,6 +4,9 @@ import { join, resolve } from 'node:path'
 import { x as exec } from 'tinyexec'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vite-plus/test'
 import { changelog } from '../src/changelog'
+import { parseHostedGitUrl } from '../src/changelog/git'
+import { formatDate } from '../src/changelog/parser'
+import { compareStrings } from '../src/changelog/writer'
 import { cleanupSandbox, createSandbox, ensureDirSync } from './helpers/sandbox'
 
 const promptsMock = vi.hoisted(() => {
@@ -345,5 +348,221 @@ describe('changelog breaking changes extraction', () => {
     // 多行 breaking 描述中不含 footer token,应完整保留
     expect(content).toContain('config file format changed.')
     expect(content).toContain('Read the migration guide before upgrading.')
+  })
+})
+
+describe('changelog multi-release, reverts, and options', () => {
+  let multiSandbox: string
+  let multiRepo: string
+
+  async function commitWithDate(repo: string, content: string, msg: string, date: string) {
+    writeFileSync(join(repo, 'file.txt'), content)
+    const gitOpts = {
+      nodeOptions: {
+        cwd: repo,
+        env: {
+          ...process.env,
+          GIT_COMMITTER_DATE: date,
+          GIT_AUTHOR_DATE: date,
+          TZ: 'UTC',
+        },
+      },
+    }
+    await exec('git', ['add', '.'], gitOpts)
+    await exec('git', ['commit', '-m', msg, `--date=${date}`], gitOpts)
+    return (await exec('git', ['rev-parse', 'HEAD'], gitOpts)).stdout.trim()
+  }
+
+  beforeAll(async () => {
+    multiSandbox = createSandbox('varlet-changelog-multi-test')
+    multiRepo = join(multiSandbox, 'repo')
+    ensureDirSync(multiRepo)
+
+    const gitOpts = { nodeOptions: { cwd: multiRepo } }
+    await exec('git', ['init'], gitOpts)
+    await exec('git', ['config', 'user.name', 'Tester'], gitOpts)
+    await exec('git', ['config', 'user.email', 'test@example.com'], gitOpts)
+    await exec('git', ['config', 'commit.gpgsign', 'false'], gitOpts)
+
+    // Use remote.origin.url fallback (no repository field in package.json)
+    await exec('git', ['remote', 'add', 'origin', 'https://github.com/varletjs/release.git'], gitOpts)
+    writeFileSync(join(multiRepo, 'package.json'), JSON.stringify({ name: 'multi-dummy', version: '1.0.0' }, null, 2))
+
+    // Initial release v0.1.0 (compare URL should use initial commit hash)
+    await commitWithDate(multiRepo, 'init', 'feat: init project', '2024-01-01T10:00:00Z')
+    await exec('git', ['tag', 'v0.1.0'], gitOpts)
+
+    // Patch release v0.1.1 with an old feature we will revert in v1.0.0, plus a same-release revert pair
+    await commitWithDate(multiRepo, 'old-feat', 'feat: old feature', '2024-01-02T10:00:00Z')
+    const sameReleaseFeatHash = await commitWithDate(
+      multiRepo,
+      'temp-feat',
+      'feat: temporary feature',
+      '2024-01-02T11:00:00Z',
+    )
+    await commitWithDate(
+      multiRepo,
+      'revert-temp',
+      `revert: "feat: temporary feature"\n\nThis reverts commit ${sameReleaseFeatHash}.`,
+      '2024-01-02T12:00:00Z',
+    )
+    // Commit at 02:00+08:00 -> previous day in UTC
+    await commitWithDate(multiRepo, 'tz', 'fix: timezone date fix', '2024-01-04T02:00:00+08:00')
+    await exec('git', ['tag', 'v0.1.1'], gitOpts)
+
+    // Empty release v0.1.2 (only chore commit)
+    await commitWithDate(multiRepo, 'chore-only', 'chore: bump', '2024-01-05T10:00:00Z')
+    await exec('git', ['tag', 'v0.1.2'], gitOpts)
+
+    // Major release v1.0.0 reverting old feature from v0.1.1 + sorting test + non-action issue ref
+    const oldFeatHash = (
+      await exec('git', ['log', '--grep=feat: old feature', '--format=%H', '-n', '1'], gitOpts)
+    ).stdout.trim()
+    await commitWithDate(
+      multiRepo,
+      'revert-old',
+      `revert: "feat: old feature"\n\nThis reverts commit ${oldFeatHash}.`,
+      '2024-01-06T10:00:00Z',
+    )
+    await commitWithDate(multiRepo, 'c1', 'feat: cli update', '2024-01-06T11:00:00Z')
+    await commitWithDate(multiRepo, 'c2', 'feat: DateInput support', '2024-01-06T12:00:00Z')
+    await commitWithDate(multiRepo, 'c3', 'feat: 中文特性', '2024-01-06T13:00:00Z')
+    await commitWithDate(multiRepo, 'c4', 'feat: with footer ref\n\n#99', '2024-01-06T14:00:00Z')
+    await exec('git', ['tag', 'v1.0.0'], gitOpts)
+
+    // Unreleased commit after v1.0.0 tag
+    await commitWithDate(multiRepo, 'unreleased', 'feat: unreleased feature', '2024-01-07T10:00:00Z')
+  })
+
+  afterAll(() => {
+    cleanupSandbox(multiSandbox)
+  })
+
+  it('handles multi-release tags, compare URLs, heading levels, and no leading blank line', async () => {
+    await changelog({ cwd: multiRepo, file: 'multi.md' })
+    const content = readFileSync(join(multiRepo, 'multi.md'), 'utf-8')
+
+    // No leading blank line when HEAD has commits after the latest tag matching package.json version
+    expect(content.startsWith('# [1.0.0]')).toBe(true)
+    // Heading levels: major/minor = #, patch = ##
+    expect(content).toContain('# [1.0.0](https://github.com/varletjs/release/compare/v0.1.2...v1.0.0) (2024-01-06)')
+    expect(content).toContain('## [0.1.2](https://github.com/varletjs/release/compare/v0.1.1...v0.1.2) (2024-01-05)')
+    expect(content).toContain('## [0.1.1](https://github.com/varletjs/release/compare/v0.1.0...v0.1.1) (2024-01-03)')
+    expect(content).toMatch(
+      /# \[0\.1\.0\]\(https:\/\/github\.com\/varletjs\/release\/compare\/[a-f0-9]{40}\.\.\.v0\.1\.0\) \(2024-01-01\)/,
+    )
+    // Non-action reference formatted with ", closes"
+    expect(content).toContain(', closes [#99](https://github.com/varletjs/release/issues/99)')
+  })
+
+  it('filters same-release reverted pairs and keeps cross-release reverts', async () => {
+    await changelog({ cwd: multiRepo, file: 'reverts.md' })
+    const content = readFileSync(join(multiRepo, 'reverts.md'), 'utf-8')
+
+    expect(content).not.toContain('temporary feature')
+    expect(content).toContain('### Reverts')
+    expect(content).toContain('feat: old feature')
+  })
+
+  it('respects releaseCount and outputUnreleased options', async () => {
+    await changelog({ cwd: multiRepo, releaseCount: 1, outputUnreleased: true, file: 'unreleased.md' })
+    const unreleased = readFileSync(join(multiRepo, 'unreleased.md'), 'utf-8')
+    expect(unreleased).toContain('Unreleased')
+    expect(unreleased).toContain('unreleased feature')
+    expect(unreleased).not.toContain('init project')
+
+    await changelog({ cwd: multiRepo, releaseCount: 1, outputUnreleased: false, file: 'no-unreleased.md' })
+    const noUnreleased = readFileSync(join(multiRepo, 'no-unreleased.md'), 'utf-8')
+    expect(noUnreleased).toBe('')
+
+    await changelog({ cwd: multiRepo, releaseCount: 2, outputUnreleased: false, file: 'latest-release.md' })
+    const latestRelease = readFileSync(join(multiRepo, 'latest-release.md'), 'utf-8')
+    expect(latestRelease.startsWith('# [1.0.0]')).toBe(true)
+    expect(latestRelease).not.toContain('Unreleased')
+    expect(latestRelease).not.toContain('init project')
+  })
+
+  it('sorts commits deterministically with en collation', async () => {
+    await changelog({ cwd: multiRepo, releaseCount: 2, file: 'sort.md' })
+    const content = readFileSync(join(multiRepo, 'sort.md'), 'utf-8')
+    const cliIdx = content.indexOf('cli update')
+    const dateInputIdx = content.indexOf('DateInput support')
+    const cjkIdx = content.indexOf('中文特性')
+
+    expect(cliIdx).toBeGreaterThan(-1)
+    expect(dateInputIdx).toBeGreaterThan(cliIdx)
+    expect(cjkIdx).toBeGreaterThan(dateInputIdx)
+    expect(compareStrings('cli', 'DateInput')).toBeLessThan(0)
+  })
+
+  it('supports writerOpt overrides for headerPartial, transform, and template', async () => {
+    await changelog({
+      cwd: multiRepo,
+      releaseCount: 2,
+      file: 'custom-writer.md',
+      writerOpt: {
+        headerPartial: (ctx) => `## Custom ${ctx.version}`,
+        transform: (commit) => ({
+          ...commit,
+          type: commit.type === 'feat' ? 'Custom Features' : null,
+          shortHash: commit.hash?.slice(0, 7),
+        }),
+      },
+    })
+    const customHeader = readFileSync(join(multiRepo, 'custom-writer.md'), 'utf-8')
+    expect(customHeader).toContain('## Custom 1.0.0')
+    expect(customHeader).toContain('### Custom Features')
+
+    await changelog({
+      cwd: multiRepo,
+      releaseCount: 2,
+      file: 'custom-template.md',
+      writerOpt: {
+        template: (ctx) => `RELEASE:${ctx.version}`,
+      },
+    })
+    expect(readFileSync(join(multiRepo, 'custom-template.md'), 'utf-8').trim()).toBe('RELEASE:1.0.0')
+  })
+
+  it('parses hosted git urls and ignores local paths', () => {
+    expect(parseHostedGitUrl('https://github.com/varletjs/release')).toEqual({
+      url: 'https://github.com/varletjs/release',
+      type: 'github',
+      host: 'https://github.com',
+      owner: 'varletjs',
+      project: 'release',
+    })
+    expect(parseHostedGitUrl('git+https://github.com/varletjs/release.git')).toEqual({
+      url: 'https://github.com/varletjs/release',
+      type: 'github',
+      host: 'https://github.com',
+      owner: 'varletjs',
+      project: 'release',
+    })
+    expect(parseHostedGitUrl('git@github.com:varletjs/release.git')).toEqual({
+      url: 'https://github.com/varletjs/release',
+      type: 'github',
+      host: 'https://github.com',
+      owner: 'varletjs',
+      project: 'release',
+    })
+    expect(parseHostedGitUrl('https://gitlab.com/group/subgroup/repo.git')).toEqual({
+      url: 'https://gitlab.com/group/subgroup/repo',
+      type: 'gitlab',
+      host: 'https://gitlab.com',
+      owner: 'group/subgroup',
+      project: 'repo',
+    })
+    expect(parseHostedGitUrl('https://bitbucket.org/team/repo.git')).toEqual({
+      url: 'https://bitbucket.org/team/repo',
+      type: 'bitbucket',
+      host: 'https://bitbucket.org',
+      owner: 'team',
+      project: 'repo',
+    })
+    expect(parseHostedGitUrl('/tmp/local/remote.git')).toBeNull()
+    expect(parseHostedGitUrl('C:\\temp\\remote.git')).toBeNull()
+    expect(parseHostedGitUrl('./remote.git')).toBeNull()
+    expect(formatDate('2024-01-04T02:00:00+08:00')).toBe('2024-01-03')
   })
 })
