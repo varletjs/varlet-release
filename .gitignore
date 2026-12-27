@@ -6,3 +6,4 @@ dist
 *.gz
 coverage
 .npmrc
+.vitest/
