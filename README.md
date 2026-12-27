@@ -243,7 +243,7 @@ changelog({
   file?: string                // Output changelog filename, defaults to 'CHANGELOG.md'
   showTypes?: string[]         // Commit types to display, defaults to ['feat', 'fix', 'perf', 'revert', 'refactor']
   outputUnreleased?: boolean   // Whether to output unreleased changes
-  writerOpt?: object           // Specific configuration for conventional-changelog-writer
+  writerOpt?: object           // Custom writer options (template, transform, partials, sorting)
 })
 ```
 
